@@ -38,15 +38,16 @@ function loadLocalEnv() {
 loadLocalEnv();
 
 const PORT = Number(process.env.PROXY_PORT || 3001);
-const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
-const PRIMARY_MODEL = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
 
-// Active free-tier models only (removed 2.5-flash-lite which returns 404)
-const FREE_FALLBACK_MODELS = [
-  PRIMARY_MODEL,
-  'gemini-3.6-flash',
-  PRIMARY_MODEL,
-].filter(Boolean);
+const GROQ_API_KEY = (process.env.GROQ_API_KEY || '').trim();
+const GROQ_MODEL = (process.env.GROQ_MODEL || 'openai/gpt-oss-120b').trim();
+
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const GEMINI_PRIMARY_MODEL = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
+const GEMINI_FALLBACK_MODELS = [GEMINI_PRIMARY_MODEL, 'gemini-3.6-flash'].filter(
+  (model, index, list) => Boolean(model) && list.indexOf(model) === index
+);
+
 const MAX_QUERY_LENGTH = 80;
 const REQUEST_TIMEOUT_MS = 12000;
 
@@ -128,7 +129,63 @@ function readBody(req, maxBytes = 8192) {
   });
 }
 
-function buildPayloadForModel(modelName, userPrompt) {
+function hasValidGroqKey() {
+  return Boolean(GROQ_API_KEY && GROQ_API_KEY !== 'your_free_groq_api_key_here');
+}
+
+function hasValidGeminiKey() {
+  return Boolean(GEMINI_API_KEY && GEMINI_API_KEY !== 'your_free_google_ai_studio_key_here');
+}
+
+async function lookupWithGroq(userPrompt) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  try {
+    const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${GROQ_API_KEY}`,
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+      model: GROQ_MODEL,
+      temperature: 0.1,
+      reasoning_effort: 'low',
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: SYSTEM_INSTRUCTION },
+        { role: 'user', content: userPrompt },
+      ],
+    }),
+    });
+    clearTimeout(timeout);
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      return { ok: false, status: response.status, detail: errText.slice(0, 250) };
+    }
+
+    const data = await response.json();
+    const rawText = data?.choices?.[0]?.message?.content;
+    if (typeof rawText !== 'string' || !rawText.trim()) {
+      return { ok: false, status: 502, detail: 'Empty Groq response' };
+    }
+
+    return { ok: true, rawText };
+  } catch (err) {
+    clearTimeout(timeout);
+    const isTimeout = err instanceof Error && err.name === 'AbortError';
+    return {
+      ok: false,
+      status: isTimeout ? 504 : 502,
+      detail: isTimeout ? 'Groq request timed out' : String(err),
+    };
+  }
+}
+
+function buildGeminiPayload(modelName, userPrompt) {
   const generationConfig = {
     temperature: 0.1,
     responseMimeType: 'application/json',
@@ -156,27 +213,54 @@ function buildPayloadForModel(modelName, userPrompt) {
   });
 }
 
-async function requestGeminiModel(modelName, userPrompt) {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    modelName
-  )}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+async function lookupWithGemini(userPrompt, query) {
+  let lastStatus = 502;
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  for (let i = 0; i < GEMINI_FALLBACK_MODELS.length; i++) {
+    const modelName = GEMINI_FALLBACK_MODELS[i];
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      modelName
+    )}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
 
-  try {
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: buildPayloadForModel(modelName, userPrompt),
-    });
-    clearTimeout(timeout);
-    return response;
-  } catch (err) {
-    clearTimeout(timeout);
-    throw err;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: buildGeminiPayload(modelName, userPrompt),
+      });
+      clearTimeout(timeout);
+      lastStatus = response.status;
+
+      if (response.status === 503 && i < GEMINI_FALLBACK_MODELS.length - 1) {
+        console.warn(`[proxy] Gemini ${modelName} 503 for "${query}", trying next model...`);
+        continue;
+      }
+
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        console.error(`[proxy] Gemini HTTP ${response.status}:`, errText.slice(0, 250));
+        return { ok: false, status: response.status };
+      }
+
+      const data = await response.json();
+      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (typeof rawText !== 'string' || !rawText.trim()) {
+        return { ok: false, status: 502 };
+      }
+
+      return { ok: true, rawText };
+    } catch (err) {
+      clearTimeout(timeout);
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      return { ok: false, status: isTimeout ? 504 : 502 };
+    }
   }
+
+  return { ok: false, status: lastStatus };
 }
 
 const server = http.createServer(async (req, res) => {
@@ -188,8 +272,10 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && req.url === '/health') {
     sendJson(res, 200, {
       ok: true,
-      hasApiKey: Boolean(GEMINI_API_KEY && GEMINI_API_KEY !== 'your_free_google_ai_studio_key_here'),
-      models: FREE_FALLBACK_MODELS,
+      groqConfigured: hasValidGroqKey(),
+      groqModel: GROQ_MODEL,
+      geminiConfigured: hasValidGeminiKey(),
+      geminiModels: GEMINI_FALLBACK_MODELS,
     });
     return;
   }
@@ -207,9 +293,9 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (!GEMINI_API_KEY || GEMINI_API_KEY === 'your_free_google_ai_studio_key_here') {
+  if (!hasValidGroqKey() && !hasValidGeminiKey()) {
     sendJson(res, 503, {
-      error: 'GEMINI_API_KEY is not configured in .env on your PC yet.',
+      error: 'Neither GROQ_API_KEY nor GEMINI_API_KEY is configured in .env on your PC.',
     });
     return;
   }
@@ -241,78 +327,64 @@ const server = http.createServer(async (req, res) => {
 
   const targetLanguage = sourceLanguage === 'en' ? 'tr' : 'en';
   const userPrompt = `"${query}" (${sourceLanguage} -> ${targetLanguage})`;
+  const startedAt = Date.now();
 
-  try {
-    let upstream = null;
-
-    for (let i = 0; i < FREE_FALLBACK_MODELS.length; i++) {
-      const candidateModel = FREE_FALLBACK_MODELS[i];
-      upstream = await requestGeminiModel(candidateModel, userPrompt);
-
-      // Switch immediately (0ms) to the next free model on 503 high demand
-      if (upstream.status === 503 && i < FREE_FALLBACK_MODELS.length - 1) {
-        const nextModel = FREE_FALLBACK_MODELS[i + 1];
-        console.warn(`[proxy] ${candidateModel} 503 for "${query}", switching immediately to ${nextModel}...`);
-        continue;
-      }
-
-      break;
-    }
-
-    if (!upstream) {
-      sendJson(res, 502, { error: 'No response from AI provider.' });
+  // 1. Primary: Groq (ultra-fast free tier)
+  if (hasValidGroqKey()) {
+    const groqOutcome = await lookupWithGroq(userPrompt);
+    if (groqOutcome.ok) {
+      console.log(`[proxy] Groq (${GROQ_MODEL}) "${query}" -> ${Date.now() - startedAt}ms`);
+      sendJson(res, 200, { rawText: groqOutcome.rawText });
       return;
     }
 
-    if (upstream.status === 429) {
-      sendJson(res, 429, {
-        error: 'Gemini free-tier quota or rate limit reached. Please wait and try again later.',
+    console.warn(
+      `[proxy] Groq failed for "${query}" (HTTP ${groqOutcome.status}): ${groqOutcome.detail}`
+    );
+
+    if (!hasValidGeminiKey()) {
+      sendJson(res, groqOutcome.status === 429 ? 429 : 502, {
+        error:
+          groqOutcome.status === 429
+            ? 'Groq free-tier rate limit reached. Please wait a moment and retry.'
+            : `Groq returned an error (HTTP ${groqOutcome.status}). Please retry.`,
       });
       return;
     }
-
-    if (upstream.status === 503) {
-      sendJson(res, 503, {
-        error: 'Gemini free-tier servers are temporarily busy. Tap Retry in a moment.',
-      });
-      return;
-    }
-
-    if (!upstream.ok) {
-      const errText = await upstream.text().catch(() => '');
-      console.error(`[proxy] Gemini HTTP ${upstream.status}:`, errText.slice(0, 300));
-      sendJson(res, 502, {
-        error: `AI provider returned an error (HTTP ${upstream.status}). Please retry later.`,
-      });
-      return;
-    }
-
-    const data = await upstream.json();
-    const rawResponseText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-
-    if (typeof rawResponseText !== 'string' || !rawResponseText.trim()) {
-      sendJson(res, 502, {
-        error: 'AI provider returned an empty response. Please try again.',
-      });
-      return;
-    }
-
-    sendJson(res, 200, { rawText: rawResponseText });
-  } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      sendJson(res, 504, {
-        error: 'The dictionary lookup timed out. Please try again.',
-      });
-      return;
-    }
-    console.error('[proxy] Upstream failure:', err);
-    sendJson(res, 502, {
-      error: 'Could not reach the Gemini API from your PC. Check your internet connection.',
-    });
   }
+
+  // 2. Fallback: Gemini free-tier chain
+  const geminiOutcome = await lookupWithGemini(userPrompt, query);
+  if (geminiOutcome.ok) {
+    console.log(`[proxy] Gemini fallback "${query}" -> ${Date.now() - startedAt}ms`);
+    sendJson(res, 200, { rawText: geminiOutcome.rawText });
+    return;
+  }
+
+  if (geminiOutcome.status === 429) {
+    sendJson(res, 429, {
+      error: 'Free-tier rate limit reached. Please wait a moment and retry.',
+    });
+    return;
+  }
+
+  if (geminiOutcome.status === 503) {
+    sendJson(res, 503, {
+      error: 'AI servers are temporarily busy. Tap Retry in a moment.',
+    });
+    return;
+  }
+
+  sendJson(res, 502, {
+    error: `AI provider returned an error (HTTP ${geminiOutcome.status}). Please retry.`,
+  });
 });
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Tiren local proxy listening on http://0.0.0.0:${PORT}`);
-  console.log(`Free models chain: ${FREE_FALLBACK_MODELS.join(' -> ')} | API key loaded: ${Boolean(GEMINI_API_KEY)}`);
+  console.log(
+    `Primary: ${hasValidGroqKey() ? `Groq (${GROQ_MODEL})` : 'Disabled'} | Fallback: ${
+      hasValidGeminiKey() ? `Gemini (${GEMINI_FALLBACK_MODELS.join(' -> ')})` : 'Disabled'
+    }`
+  );
 });
