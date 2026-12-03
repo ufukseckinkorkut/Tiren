@@ -233,6 +233,10 @@ export default function HomeScreen() {
     }
   };
 
+  const cleanIpa = result?.pronunciation?.ipa
+    ? result.pronunciation.ipa.replace(/^\/+|\/+$/g, '').trim()
+    : undefined;
+
   return (
     <View style={[styles.screen, { backgroundColor: colors.background }]}>
       <SafeAreaView style={styles.safeArea} edges={['top']}>
@@ -243,22 +247,23 @@ export default function HomeScreen() {
           {/* Header */}
           <View style={styles.headerRow}>
             <View style={styles.headerText}>
-              <Text style={[styles.appTitle, { color: colors.text }]}>Tiren</Text>
+              <View style={styles.titleWithBadge}>
+                <Text style={[styles.appTitle, { color: colors.text }]}>Tiren</Text>
+                {isProxyConfigured && (
+                  <Pressable
+                    onPress={handleToggleMode}
+                    style={[styles.modePill, { backgroundColor: colors.backgroundElement }]}
+                    accessibilityRole="button">
+                    <Text style={[styles.modePillText, { color: colors.textSecondary }]}>
+                      {useMockMode ? 'Mock' : 'Live AI'}
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
               <Text style={[styles.subtitle, { color: colors.textSecondary }]}>
                 English ↔ Turkish Dictionary
               </Text>
             </View>
-
-            {isProxyConfigured && (
-              <Pressable
-                onPress={handleToggleMode}
-                style={[styles.modePill, { backgroundColor: colors.backgroundElement }]}
-                accessibilityRole="button">
-                <Text style={[styles.modePillText, { color: colors.textSecondary }]}>
-                  {useMockMode ? 'Mock Mode' : 'Live AI'}
-                </Text>
-              </Pressable>
-            )}
           </View>
 
           {/* Direction Selector */}
@@ -401,11 +406,11 @@ export default function HomeScreen() {
             <>
               <View style={[styles.emptyCard, { backgroundColor: colors.backgroundElement }]}>
                 <Text style={[styles.emptyTitle, { color: colors.text }]}>
-                  Look up a word to see grouped meanings
+                  Look up a word
                 </Text>
                 <Text style={[styles.emptyBody, { color: colors.textSecondary }]}>
                   Enter any {sourceLang === 'en' ? 'English' : 'Turkish'} word above or tap a
-                  sample word to view multiple meanings, translations, and examples.
+                  sample word.
                 </Text>
 
                 <View style={styles.chipRow}>
@@ -492,10 +497,10 @@ export default function HomeScreen() {
                   </View>
                 </View>
 
-                {result.pronunciation?.ipa && (
+                {cleanIpa && (
                   <Text style={[styles.pronunciationText, { color: colors.textSecondary }]}>
-                    /{result.pronunciation.ipa}/
-                    {result.pronunciation.note ? ` • ${result.pronunciation.note}` : ''}
+                    /{cleanIpa}/
+                    {result.pronunciation?.note ? ` • ${result.pronunciation.note}` : ''}
                   </Text>
                 )}
 
@@ -503,9 +508,9 @@ export default function HomeScreen() {
                   <Text style={[styles.previewNotice, { color: colors.textSecondary }]}>
                     {result.generatedByAI
                       ? isCachedResult
-                        ? 'Saved on device • AI-generated assistance'
-                        : 'AI-generated assistance • verify critical usage'
-                      : 'Local mock data • validated via DictionaryResult parser'}
+                        ? 'Saved on device • AI-generated'
+                        : 'AI-generated dictionary assistance'
+                      : 'Local mock data'}
                   </Text>
 
                   {result.generatedByAI && isCachedResult && !useMockMode && (
@@ -532,22 +537,24 @@ export default function HomeScreen() {
                         {entry.partOfSpeech}
                       </Text>
                     )}
-                    {entry.usageLabel && (
+                    {(entry.usageLabel || entry.meaning) && (
                       <View
                         style={[
                           styles.usageBadge,
                           { backgroundColor: colors.backgroundSelected },
                         ]}>
                         <Text style={[styles.usageText, { color: colors.textSecondary }]}>
-                          {entry.usageLabel}
+                          {entry.usageLabel ?? entry.meaning}
                         </Text>
                       </View>
                     )}
                   </View>
 
-                  <Text style={[styles.meaningText, { color: colors.textSecondary }]}>
-                    {entry.meaning}
-                  </Text>
+                  {entry.usageLabel && entry.meaning && (
+                    <Text style={[styles.meaningText, { color: colors.textSecondary }]}>
+                      {entry.meaning}
+                    </Text>
+                  )}
 
                   <View style={styles.translationsWrap}>
                     {entry.translations.map((item) => (
@@ -564,13 +571,7 @@ export default function HomeScreen() {
                     ))}
                   </View>
 
-                  {entry.synonyms && entry.synonyms.length > 0 && (
-                    <Text style={[styles.synonymsText, { color: colors.textSecondary }]}>
-                      Synonyms: {entry.synonyms.join(', ')}
-                    </Text>
-                  )}
-
-                  {entry.examples.length > 0 && (
+                  {entry.examples && entry.examples.length > 0 && (
                     <View
                       style={[
                         styles.examplesBox,
@@ -602,7 +603,7 @@ export default function HomeScreen() {
                     { backgroundColor: colors.backgroundElement },
                   ]}>
                   <Text style={[styles.sectionHeading, { color: colors.text }]}>
-                    Related Phrases & Expressions
+                    Common Phrases
                   </Text>
                   {result.relatedPhrases.map((item) => (
                     <View key={item.phrase} style={styles.phraseRow}>
@@ -614,18 +615,6 @@ export default function HomeScreen() {
                         {item.meaning}
                       </Text>
                     </View>
-                  ))}
-                </View>
-              )}
-
-              {result.notes && result.notes.length > 0 && (
-                <View style={styles.notesBox}>
-                  {result.notes.map((note, idx) => (
-                    <Text
-                      key={idx}
-                      style={[styles.noteText, { color: colors.textSecondary }]}>
-                      {note}
-                    </Text>
                   ))}
                 </View>
               )}
@@ -662,6 +651,11 @@ const styles = StyleSheet.create({
   headerText: {
     gap: Spacing.one,
   },
+  titleWithBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.two,
+  },
   appTitle: {
     fontSize: 30,
     fontWeight: '700',
@@ -671,13 +665,12 @@ const styles = StyleSheet.create({
     fontSize: 15,
   },
   modePill: {
-    paddingHorizontal: Spacing.three,
-    paddingVertical: 6,
+    paddingHorizontal: Spacing.two,
+    paddingVertical: 4,
     borderRadius: 999,
-    marginTop: 4,
   },
   modePillText: {
-    fontSize: 12,
+    fontSize: 11,
     fontWeight: '600',
   },
   directionBar: {
@@ -879,9 +872,6 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '600',
   },
-  synonymsText: {
-    fontSize: 13,
-  },
   examplesBox: {
     borderTopWidth: StyleSheet.hairlineWidth,
     paddingTop: Spacing.two,
@@ -911,12 +901,5 @@ const styles = StyleSheet.create({
   },
   phraseMeaning: {
     fontSize: 13,
-  },
-  notesBox: {
-    paddingHorizontal: Spacing.one,
-  },
-  noteText: {
-    fontSize: 12,
-    lineHeight: 18,
   },
 });

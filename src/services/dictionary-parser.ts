@@ -1,10 +1,10 @@
 import {
-    DictionaryEntry,
-    DictionaryExample,
-    DictionaryResult,
-    LanguageCode,
-    ParseOutcome,
-    RelatedPhrase,
+  DictionaryEntry,
+  DictionaryExample,
+  DictionaryResult,
+  LanguageCode,
+  ParseOutcome,
+  RelatedPhrase,
 } from '@/types/dictionary';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -71,13 +71,12 @@ function parseEntry(rawEntry: unknown): DictionaryEntry | null {
     return null;
   }
 
-  const meaning = asNonEmptyString(rawEntry.meaning);
   const translations = asStringArray(rawEntry.translations);
-
-  if (!meaning || translations.length === 0) {
+  if (translations.length === 0) {
     return null;
   }
 
+  const meaning = asNonEmptyString(rawEntry.meaning);
   const partOfSpeech = asNonEmptyString(rawEntry.partOfSpeech);
   const usageLabel = asNonEmptyString(rawEntry.usageLabel);
   const examples = parseExamples(rawEntry.examples);
@@ -85,10 +84,10 @@ function parseEntry(rawEntry: unknown): DictionaryEntry | null {
 
   return {
     ...(partOfSpeech ? { partOfSpeech } : {}),
-    meaning,
+    ...(meaning ? { meaning } : {}),
     translations,
     ...(usageLabel ? { usageLabel } : {}),
-    examples,
+    ...(examples.length > 0 ? { examples } : {}),
     ...(synonyms.length > 0 ? { synonyms } : {}),
   };
 }
@@ -171,7 +170,8 @@ export function parseDictionaryResponse(
 
   let pronunciation: DictionaryResult['pronunciation'];
   if (isRecord(parsed.pronunciation)) {
-    const ipa = asNonEmptyString(parsed.pronunciation.ipa);
+    const rawIpa = asNonEmptyString(parsed.pronunciation.ipa);
+    const ipa = rawIpa ? rawIpa.replace(/^\/+|\/+$/g, '').trim() : undefined;
     const note = asNonEmptyString(parsed.pronunciation.note);
     if (ipa || note) {
       pronunciation = {

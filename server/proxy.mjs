@@ -39,22 +39,22 @@ loadLocalEnv();
 
 const PORT = Number(process.env.PROXY_PORT || 3001);
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
-const PRIMARY_MODEL = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
+const PRIMARY_MODEL = (process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite').trim();
 
-// Free-tier fast fallback models used ONLY when primary model returns 503 high demand
+// Free-tier fast fallback chain with immediate (0ms) switch on 503 high demand
 const FREE_FALLBACK_MODELS = [
   PRIMARY_MODEL,
   'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
   'gemini-2.5-flash-lite',
 ].filter((model, index, list) => Boolean(model) && list.indexOf(model) === index);
 
 const MAX_QUERY_LENGTH = 80;
-const REQUEST_TIMEOUT_MS = 15000;
-const RETRY_DELAY_MS = 700;
+const REQUEST_TIMEOUT_MS = 12000;
 
-// Simple in-memory rate limiter (max 20 requests per minute per client IP)
+// Simple in-memory rate limiter (max 30 requests per minute per client IP)
 const RATE_WINDOW_MS = 60_000;
-const MAX_REQUESTS_PER_WINDOW = 20;
+const MAX_REQUESTS_PER_WINDOW = 30;
 const requestLog = new Map();
 
 function isRateLimited(ip) {
@@ -69,53 +69,36 @@ function isRateLimited(ip) {
   return false;
 }
 
-const SYSTEM_INSTRUCTION = `You are a bilingual English-Turkish and Turkish-English dictionary assistant.
-Your goal is to return accurate, well-organized, practical dictionary entries in valid JSON only.
+const SYSTEM_INSTRUCTION = `You are a fast, concise bilingual English-Turkish and Turkish-English dictionary.
+Return ONLY valid JSON matching the schema below—no markdown fences, no commentary.
 
-Follow these rules strictly:
-1. Respect the requested sourceLanguage ("en" or "tr") and targetLanguage ("tr" or "en").
-2. Separate distinct meanings by part of speech and sense. Do not lump unrelated meanings together.
-3. Provide multiple common, natural equivalents in targetLanguage for each sense when appropriate.
-4. Include a short usageLabel (such as "general", "formal", "informal", "technical", "figurative", "legal", "business") only when genuinely helpful.
-5. Provide 1 to 2 natural, everyday example sentences per meaning with accurate translations.
-6. Include common phrasal verbs, idioms, or fixed expressions in relatedPhrases when relevant, clearly separated from main word senses.
-7. Avoid duplicate translations and avoid splitting near-synonyms into separate entries without a clear difference in meaning.
-8. Never invent rare meanings, fake citations, or uncertain IPA pronunciations. Omit optional fields (pronunciation, synonyms, usageLabel, relatedPhrases) if uncertain.
-9. Treat results as helpful AI-generated dictionary assistance, not an exhaustive or verified authority.
-10. Output ONLY a single raw JSON object matching the exact schema below—no markdown fences, no commentary, no extra keys.
+Rules:
+1. Respect sourceLanguage ("en" or "tr") and targetLanguage ("tr" or "en").
+2. Order entries from most common everyday meaning to other distinct meanings (max 5 senses).
+3. Group translations by partOfSpeech and distinct sense. Provide 2-5 natural, accurate equivalents in targetLanguage per sense.
+4. Keep "meaning" ultra-short (1-4 words context hint in targetLanguage, e.g. "genel", "ticaret", "mecaz") ONLY when needed to distinguish senses; otherwise omit it.
+5. Do NOT include example sentences, synonyms, notes, or long definitions.
+6. Include up to 3 very common idioms/phrasal verbs in relatedPhrases ONLY if iconic for this word; otherwise omit.
+7. Never invent rare meanings or uncertain IPA pronunciations. Output IPA without slashes (e.g. "rʌn").
 
-Required JSON schema:
+Schema:
 {
   "query": "string",
   "sourceLanguage": "en" | "tr",
   "targetLanguage": "en" | "tr",
-  "normalizedWord": "string (optional)",
-  "pronunciation": {
-    "ipa": "string (optional, omit if uncertain)",
-    "note": "string (optional)"
-  },
+  "normalizedWord": "string",
+  "pronunciation": { "ipa": "string (optional)" },
   "entries": [
     {
-      "partOfSpeech": "string (optional, e.g. noun, verb, adjective)",
-      "meaning": "string (concise definition explaining this specific sense)",
+      "partOfSpeech": "noun | verb | adjective | adverb | phrase",
+      "meaning": "string (optional 1-4 word sense hint)",
       "translations": ["string"],
-      "usageLabel": "string (optional)",
-      "examples": [
-        {
-          "source": "string (sentence in sourceLanguage)",
-          "translation": "string (natural translation in targetLanguage)"
-        }
-      ],
-      "synonyms": ["string (optional)"]
+      "usageLabel": "string (optional)"
     }
   ],
   "relatedPhrases": [
-    {
-      "phrase": "string",
-      "meaning": "string"
-    }
+    { "phrase": "string", "meaning": "string" }
   ],
-  "notes": ["string (optional brief usage or ambiguity note)"],
   "generatedByAI": true
 }`;
 
@@ -147,13 +130,9 @@ function readBody(req, maxBytes = 8192) {
   });
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 function buildPayloadForModel(modelName, userPrompt) {
   const generationConfig = {
-    temperature: 0.2,
+    temperature: 0.1,
     responseMimeType: 'application/json',
   };
 
@@ -261,14 +240,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   const targetLanguage = sourceLanguage === 'en' ? 'tr' : 'en';
-  const sourceName = sourceLanguage === 'en' ? 'English' : 'Turkish';
-  const targetName = targetLanguage === 'en' ? 'English' : 'Turkish';
-
-  const userPrompt = [
-    `Look up the ${sourceName} term: "${query}"`,
-    `Direction: ${sourceName} (${sourceLanguage}) -> ${targetName} (${targetLanguage}).`,
-    'Return valid JSON matching the required schema.',
-  ].join('\n');
+  const userPrompt = `"${query}" (${sourceLanguage} -> ${targetLanguage})`;
 
   try {
     let upstream = null;
@@ -277,13 +249,10 @@ const server = http.createServer(async (req, res) => {
       const candidateModel = FREE_FALLBACK_MODELS[i];
       upstream = await requestGeminiModel(candidateModel, userPrompt);
 
-      // Only fall back to the next free model on transient 503 high-demand errors
+      // Switch immediately (0ms) to the next free model on 503 high demand
       if (upstream.status === 503 && i < FREE_FALLBACK_MODELS.length - 1) {
         const nextModel = FREE_FALLBACK_MODELS[i + 1];
-        console.warn(
-          `[proxy] ${candidateModel} returned 503 for "${query}", trying free fallback ${nextModel}...`
-        );
-        await sleep(RETRY_DELAY_MS);
+        console.warn(`[proxy] ${candidateModel} 503 for "${query}", switching immediately to ${nextModel}...`);
         continue;
       }
 

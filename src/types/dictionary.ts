@@ -12,10 +12,10 @@ export type DictionaryExample = {
 
 export type DictionaryEntry = {
   partOfSpeech?: string;
-  meaning: string;
+  meaning?: string;
   translations: string[];
   usageLabel?: string;
-  examples: DictionaryExample[];
+  examples?: DictionaryExample[];
   synonyms?: string[];
 };
 
