@@ -1,3 +1,4 @@
+import * as Clipboard from 'expo-clipboard';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -9,6 +10,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useColorScheme,
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -29,12 +31,42 @@ import {
   HistoryItem,
   makeEntryId,
   toggleFavorite,
+  updateCachedExamples,
 } from '@/services/local-storage';
 import { SAMPLE_WORDS } from '@/services/mock-dictionary';
-import { DictionaryResult, LanguageCode } from '@/types/dictionary';
+import { DictionaryExample, DictionaryResult, LanguageCode } from '@/types/dictionary';
+
+function getPosBadgeColors(pos: string | undefined, isDark: boolean) {
+  const normalized = (pos ?? '').toLowerCase();
+  if (normalized.includes('noun')) {
+    return isDark
+      ? { bg: '#172554', text: '#93C5FD' }
+      : { bg: '#DBEAFE', text: '#1D4ED8' };
+  }
+  if (normalized.includes('verb')) {
+    return isDark
+      ? { bg: '#064E3B', text: '#6EE7B7' }
+      : { bg: '#D1FAE5', text: '#047857' };
+  }
+  if (normalized.includes('adj')) {
+    return isDark
+      ? { bg: '#451A03', text: '#FCD34D' }
+      : { bg: '#FEF3C7', text: '#B45309' };
+  }
+  if (normalized.includes('adv')) {
+    return isDark
+      ? { bg: '#2E1065', text: '#C4B5FD' }
+      : { bg: '#EDE9FE', text: '#6D28D9' };
+  }
+  return isDark
+    ? { bg: '#27272A', text: '#D4D4D8' }
+    : { bg: '#F4F4F5', text: '#3F3F46' };
+}
 
 export default function HomeScreen() {
   const colors = useTheme();
+  const colorScheme = useColorScheme();
+  const isDark = colorScheme === 'dark';
   const router = useRouter();
   const params = useLocalSearchParams<{
     q?: string;
@@ -48,12 +80,16 @@ export default function HomeScreen() {
   const [isCachedResult, setIsCachedResult] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [isLoadingExamples, setIsLoadingExamples] = useState(false);
+  const [examplesError, setExamplesError] = useState<string | null>(null);
+  const [copiedWord, setCopiedWord] = useState<string | null>(null);
   const [useMockMode, setUseMockMode] = useState(!isProxyConfigured);
   const [favoriteIds, setFavoriteIds] = useState<Set<string>>(new Set());
   const [recentHistory, setRecentHistory] = useState<HistoryItem[]>([]);
 
   const handledParamTsRef = useRef<string | undefined>(undefined);
   const hasLoadedInitialDirRef = useRef(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const targetLang: LanguageCode = sourceLang === 'en' ? 'tr' : 'en';
 
@@ -88,6 +124,25 @@ export default function HomeScreen() {
     }, [refreshLocalState])
   );
 
+  const showCopiedToast = (word: string) => {
+    setCopiedWord(word);
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      setCopiedWord(null);
+    }, 1600);
+  };
+
+  const handleCopyTranslation = async (word: string) => {
+    try {
+      await Clipboard.setStringAsync(word);
+      showCopiedToast(word);
+    } catch {
+      // Ignore clipboard permission errors
+    }
+  };
+
   const handleSearch = useCallback(
     async (
       overrideText?: string,
@@ -106,6 +161,7 @@ export default function HomeScreen() {
       Keyboard.dismiss();
       setQuery(textToSearch);
       setErrorMessage(null);
+      setExamplesError(null);
 
       // Return cached entry instantly when available in Live AI mode
       if (!mockActive && !forceRefresh) {
@@ -138,6 +194,33 @@ export default function HomeScreen() {
     },
     [isLoading, query, sourceLang, useMockMode]
   );
+
+  const handleReverseLookup = (word: string) => {
+    const nextLang: LanguageCode = sourceLang === 'en' ? 'tr' : 'en';
+    setSourceLang(nextLang);
+    void handleSearch(word, nextLang);
+  };
+
+  const handleLoadExamples = async () => {
+    if (!result || isLoadingExamples) return;
+
+    setIsLoadingExamples(true);
+    setExamplesError(null);
+
+    const provider = useMockMode ? mockDictionaryService : liveDictionaryService;
+    const outcome = await provider.lookupExamples(
+      result.normalizedWord ?? result.query,
+      result.sourceLanguage
+    );
+
+    setIsLoadingExamples(false);
+    if (outcome.ok) {
+      const updated = await updateCachedExamples(result, outcome.data);
+      setResult(updated);
+    } else {
+      setExamplesError(outcome.error);
+    }
+  };
 
   // Handle opening a word tapped from the Saved / History tab
   useEffect(() => {
@@ -198,6 +281,7 @@ export default function HomeScreen() {
     setResult(null);
     setIsCachedResult(false);
     setErrorMessage(null);
+    setExamplesError(null);
   };
 
   const currentResultId = result
@@ -237,6 +321,11 @@ export default function HomeScreen() {
     ? result.pronunciation.ipa.replace(/^\/+|\/+$/g, '').trim()
     : undefined;
 
+  const allExamples: DictionaryExample[] = useMemo(() => {
+    if (!result) return [];
+    return result.entries.flatMap((entry) => entry.examples ?? []);
+  }, [result]);
+
   return (
     <View style={[styles.screen, { backgroundColor: colors.background }]}>
       <SafeAreaView style={styles.safeArea} edges={['top']}>
@@ -264,6 +353,18 @@ export default function HomeScreen() {
                 English ↔ Turkish Dictionary
               </Text>
             </View>
+
+            {copiedWord && (
+              <View
+                style={[
+                  styles.copiedToast,
+                  { backgroundColor: colors.text },
+                ]}>
+                <Text style={[styles.copiedToastText, { color: colors.background }]}>
+                  ✓ Copied “{copiedWord}”
+                </Text>
+              </View>
+            )}
           </View>
 
           {/* Direction Selector */}
@@ -508,9 +609,9 @@ export default function HomeScreen() {
                   <Text style={[styles.previewNotice, { color: colors.textSecondary }]}>
                     {result.generatedByAI
                       ? isCachedResult
-                        ? 'Saved on device • AI-generated'
-                        : 'AI-generated dictionary assistance'
-                      : 'Local mock data'}
+                        ? 'Saved on device • Tap to copy, hold to look up'
+                        : 'Tap a translation to copy • Hold to look up'
+                      : 'Local mock data • Tap to copy, hold to look up'}
                   </Text>
 
                   {result.generatedByAI && isCachedResult && !useMockMode && (
@@ -524,78 +625,77 @@ export default function HomeScreen() {
                 </View>
               </View>
 
-              {result.entries.map((entry, idx) => (
-                <View
-                  key={`${entry.partOfSpeech ?? 'entry'}-${idx}`}
-                  style={[styles.entryCard, { backgroundColor: colors.backgroundElement }]}>
-                  <View style={styles.entryMetaRow}>
-                    <Text style={[styles.entryIndex, { color: colors.textSecondary }]}>
-                      {idx + 1}.
-                    </Text>
-                    {entry.partOfSpeech && (
-                      <Text style={[styles.posText, { color: colors.text }]}>
-                        {entry.partOfSpeech}
+              {result.entries.map((entry, idx) => {
+                const posColors = getPosBadgeColors(entry.partOfSpeech, isDark);
+                const isPrimarySense = idx === 0;
+
+                return (
+                  <View
+                    key={`${entry.partOfSpeech ?? 'entry'}-${idx}`}
+                    style={[
+                      styles.entryCard,
+                      { backgroundColor: colors.backgroundElement },
+                      isPrimarySense && {
+                        borderLeftWidth: 3,
+                        borderLeftColor: colors.text,
+                      },
+                    ]}>
+                    <View style={styles.entryMetaRow}>
+                      <Text style={[styles.entryIndex, { color: colors.textSecondary }]}>
+                        {idx + 1}.
                       </Text>
-                    )}
-                    {(entry.usageLabel || entry.meaning) && (
-                      <View
-                        style={[
-                          styles.usageBadge,
-                          { backgroundColor: colors.backgroundSelected },
-                        ]}>
-                        <Text style={[styles.usageText, { color: colors.textSecondary }]}>
-                          {entry.usageLabel ?? entry.meaning}
-                        </Text>
-                      </View>
-                    )}
-                  </View>
-
-                  {entry.usageLabel && entry.meaning && (
-                    <Text style={[styles.meaningText, { color: colors.textSecondary }]}>
-                      {entry.meaning}
-                    </Text>
-                  )}
-
-                  <View style={styles.translationsWrap}>
-                    {entry.translations.map((item) => (
-                      <View
-                        key={item}
-                        style={[
-                          styles.translationPill,
-                          { backgroundColor: colors.background },
-                        ]}>
-                        <Text style={[styles.translationText, { color: colors.text }]}>
-                          {item}
-                        </Text>
-                      </View>
-                    ))}
-                  </View>
-
-                  {entry.examples && entry.examples.length > 0 && (
-                    <View
-                      style={[
-                        styles.examplesBox,
-                        { borderTopColor: colors.backgroundSelected },
-                      ]}>
-                      {entry.examples.map((ex, exIdx) => (
-                        <View key={exIdx} style={styles.exampleItem}>
-                          <Text style={[styles.exampleSource, { color: colors.text }]}>
-                            “{ex.source}”
-                          </Text>
-                          <Text
-                            style={[
-                              styles.exampleTranslation,
-                              { color: colors.textSecondary },
-                            ]}>
-                            {ex.translation}
+                      {entry.partOfSpeech && (
+                        <View style={[styles.posBadge, { backgroundColor: posColors.bg }]}>
+                          <Text style={[styles.posText, { color: posColors.text }]}>
+                            {entry.partOfSpeech}
                           </Text>
                         </View>
+                      )}
+                      {(entry.usageLabel || entry.meaning) && (
+                        <View
+                          style={[
+                            styles.usageBadge,
+                            { backgroundColor: colors.backgroundSelected },
+                          ]}>
+                          <Text style={[styles.usageText, { color: colors.textSecondary }]}>
+                            {entry.usageLabel ?? entry.meaning}
+                          </Text>
+                        </View>
+                      )}
+                    </View>
+
+                    {entry.usageLabel && entry.meaning && (
+                      <Text style={[styles.meaningText, { color: colors.textSecondary }]}>
+                        {entry.meaning}
+                      </Text>
+                    )}
+
+                    <View style={styles.translationsWrap}>
+                      {entry.translations.map((item) => (
+                        <Pressable
+                          key={item}
+                          onPress={() => void handleCopyTranslation(item)}
+                          onLongPress={() => handleReverseLookup(item)}
+                          delayLongPress={320}
+                          style={({ pressed }) => [
+                            styles.translationPill,
+                            {
+                              backgroundColor: pressed
+                                ? colors.backgroundSelected
+                                : colors.background,
+                            },
+                          ]}>
+                          <Text style={[styles.translationText, { color: colors.text }]}>
+                            {item}
+                          </Text>
+                        </Pressable>
                       ))}
                     </View>
-                  )}
-                </View>
-              ))}
+                  </View>
+                );
+              })}
 
+              {/* Related Phrases */}
               {result.relatedPhrases && result.relatedPhrases.length > 0 && (
                 <View
                   style={[
@@ -606,7 +706,10 @@ export default function HomeScreen() {
                     Common Phrases
                   </Text>
                   {result.relatedPhrases.map((item) => (
-                    <View key={item.phrase} style={styles.phraseRow}>
+                    <Pressable
+                      key={item.phrase}
+                      onPress={() => void handleCopyTranslation(item.phrase)}
+                      style={styles.phraseRow}>
                       <Text style={[styles.phraseTerm, { color: colors.text }]}>
                         {item.phrase}
                       </Text>
@@ -614,8 +717,67 @@ export default function HomeScreen() {
                         style={[styles.phraseMeaning, { color: colors.textSecondary }]}>
                         {item.meaning}
                       </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              )}
+
+              {/* Optional Example Sentences */}
+              {allExamples.length > 0 ? (
+                <View
+                  style={[
+                    styles.entryCard,
+                    { backgroundColor: colors.backgroundElement },
+                  ]}>
+                  <Text style={[styles.sectionHeading, { color: colors.text }]}>
+                    Example Sentences
+                  </Text>
+                  {allExamples.map((ex, exIdx) => (
+                    <View
+                      key={exIdx}
+                      style={[
+                        styles.exampleItem,
+                        exIdx > 0 && {
+                          borderTopWidth: StyleSheet.hairlineWidth,
+                          borderTopColor: colors.backgroundSelected,
+                          paddingTop: Spacing.two,
+                        },
+                      ]}>
+                      <Text style={[styles.exampleSource, { color: colors.text }]}>
+                        “{ex.source}”
+                      </Text>
+                      <Text
+                        style={[
+                          styles.exampleTranslation,
+                          { color: colors.textSecondary },
+                        ]}>
+                        {ex.translation}
+                      </Text>
                     </View>
                   ))}
+                </View>
+              ) : (
+                <View style={styles.examplesActionWrap}>
+                  <Pressable
+                    onPress={() => void handleLoadExamples()}
+                    disabled={isLoadingExamples}
+                    style={[
+                      styles.examplesButton,
+                      { backgroundColor: colors.backgroundElement },
+                    ]}>
+                    {isLoadingExamples ? (
+                      <ActivityIndicator size="small" color={colors.text} />
+                    ) : (
+                      <Text style={[styles.examplesButtonText, { color: colors.text }]}>
+                        ＋ Show example sentences
+                      </Text>
+                    )}
+                  </Pressable>
+                  {examplesError && (
+                    <Text style={[styles.examplesErrorText, { color: colors.textSecondary }]}>
+                      {examplesError}
+                    </Text>
+                  )}
                 </View>
               )}
             </View>
@@ -644,7 +806,7 @@ const styles = StyleSheet.create({
   },
   headerRow: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
+    alignItems: 'center',
     justifyContent: 'space-between',
     gap: Spacing.two,
   },
@@ -671,6 +833,16 @@ const styles = StyleSheet.create({
   },
   modePillText: {
     fontSize: 11,
+    fontWeight: '600',
+  },
+  copiedToast: {
+    paddingHorizontal: Spacing.three,
+    paddingVertical: 6,
+    borderRadius: 999,
+    maxWidth: 180,
+  },
+  copiedToastText: {
+    fontSize: 12,
     fontWeight: '600',
   },
   directionBar: {
@@ -840,10 +1012,14 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '700',
   },
+  posBadge: {
+    paddingHorizontal: Spacing.two,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
   posText: {
-    fontSize: 14,
+    fontSize: 12,
     fontWeight: '700',
-    fontStyle: 'italic',
   },
   usageBadge: {
     paddingHorizontal: Spacing.two,
@@ -865,27 +1041,12 @@ const styles = StyleSheet.create({
   },
   translationPill: {
     paddingHorizontal: Spacing.three,
-    paddingVertical: 6,
+    paddingVertical: 7,
     borderRadius: 10,
   },
   translationText: {
     fontSize: 15,
     fontWeight: '600',
-  },
-  examplesBox: {
-    borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: Spacing.two,
-    gap: Spacing.two,
-  },
-  exampleItem: {
-    gap: 2,
-  },
-  exampleSource: {
-    fontSize: 14,
-    fontStyle: 'italic',
-  },
-  exampleTranslation: {
-    fontSize: 13,
   },
   sectionHeading: {
     fontSize: 15,
@@ -901,5 +1062,33 @@ const styles = StyleSheet.create({
   },
   phraseMeaning: {
     fontSize: 13,
+  },
+  exampleItem: {
+    gap: 3,
+  },
+  exampleSource: {
+    fontSize: 14,
+    fontStyle: 'italic',
+  },
+  exampleTranslation: {
+    fontSize: 13,
+  },
+  examplesActionWrap: {
+    alignItems: 'center',
+    gap: Spacing.one,
+  },
+  examplesButton: {
+    width: '100%',
+    paddingVertical: 12,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  examplesButtonText: {
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  examplesErrorText: {
+    fontSize: 12,
   },
 });

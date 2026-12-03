@@ -1,6 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
-import { DictionaryResult, LanguageCode } from '@/types/dictionary';
+import { DictionaryExample, DictionaryResult, LanguageCode } from '@/types/dictionary';
 
 const KEYS = {
   FAVORITES: 'tiren:favorites:v1',
@@ -8,7 +8,7 @@ const KEYS = {
   DEFAULT_DIRECTION: 'tiren:default_direction:v1',
 } as const;
 
-const MAX_HISTORY_ITEMS = 25;
+const MAX_HISTORY_ITEMS = 30;
 
 export type FavoriteItem = {
   id: string;
@@ -133,6 +133,37 @@ export async function addHistoryEntry(result: DictionaryResult): Promise<History
 
   await AsyncStorage.setItem(KEYS.HISTORY, JSON.stringify(next));
   return next;
+}
+
+export async function updateCachedExamples(
+  result: DictionaryResult,
+  examples: DictionaryExample[]
+): Promise<DictionaryResult> {
+  const updatedEntries = result.entries.map((entry, idx) =>
+    idx === 0 ? { ...entry, examples } : entry
+  );
+  const updatedResult: DictionaryResult = {
+    ...result,
+    entries: updatedEntries,
+  };
+
+  const id = makeEntryId(updatedResult.normalizedWord ?? updatedResult.query, updatedResult.sourceLanguage);
+
+  const [favs, hist] = await Promise.all([getFavorites(), getHistory()]);
+
+  if (favs.some((f) => f.id === id)) {
+    const nextFavs = favs.map((f) => (f.id === id ? { ...f, result: updatedResult } : f));
+    await AsyncStorage.setItem(KEYS.FAVORITES, JSON.stringify(nextFavs));
+  }
+
+  if (hist.some((h) => h.id === id)) {
+    const nextHist = hist.map((h) =>
+      h.id === id ? { ...h, cachedResult: updatedResult } : h
+    );
+    await AsyncStorage.setItem(KEYS.HISTORY, JSON.stringify(nextHist));
+  }
+
+  return updatedResult;
 }
 
 export async function clearHistory(): Promise<void> {

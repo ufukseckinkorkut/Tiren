@@ -68,7 +68,7 @@ function isRateLimited(ip) {
   return false;
 }
 
-const SYSTEM_INSTRUCTION = `You are a fast, concise bilingual English-Turkish and Turkish-English dictionary.
+const LOOKUP_SYSTEM_INSTRUCTION = `You are a fast, concise bilingual English-Turkish and Turkish-English dictionary.
 Return ONLY valid JSON matching the schema below—no markdown fences, no commentary.
 
 Rules:
@@ -99,6 +99,23 @@ Schema:
     { "phrase": "string", "meaning": "string" }
   ],
   "generatedByAI": true
+}`;
+
+const EXAMPLES_SYSTEM_INSTRUCTION = `You are a bilingual English-Turkish dictionary assistant.
+Return ONLY valid JSON containing 2 to 3 natural, everyday example sentences demonstrating the given word/phrase in context.
+
+Rules:
+1. "source" must be a natural sentence in sourceLanguage using the queried term.
+2. "translation" must be its natural, accurate translation in targetLanguage.
+3. Cover the most common meanings cleanly. Keep sentences practical and concise.
+4. Output ONLY raw JSON matching this schema:
+{
+  "examples": [
+    {
+      "source": "string",
+      "translation": "string"
+    }
+  ]
 }`;
 
 function sendJson(res, statusCode, payload) {
@@ -137,7 +154,7 @@ function hasValidGeminiKey() {
   return Boolean(GEMINI_API_KEY && GEMINI_API_KEY !== 'your_free_google_ai_studio_key_here');
 }
 
-async function lookupWithGroq(userPrompt) {
+async function lookupWithGroq(systemInstruction, userPrompt) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
@@ -150,15 +167,15 @@ async function lookupWithGroq(userPrompt) {
       },
       signal: controller.signal,
       body: JSON.stringify({
-      model: GROQ_MODEL,
-      temperature: 0.1,
-      reasoning_effort: 'low',
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: SYSTEM_INSTRUCTION },
-        { role: 'user', content: userPrompt },
-      ],
-    }),
+        model: GROQ_MODEL,
+        temperature: 0.1,
+        reasoning_effort: 'low',
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: userPrompt },
+        ],
+      }),
     });
     clearTimeout(timeout);
 
@@ -185,7 +202,7 @@ async function lookupWithGroq(userPrompt) {
   }
 }
 
-function buildGeminiPayload(modelName, userPrompt) {
+function buildGeminiPayload(modelName, systemInstruction, userPrompt) {
   const generationConfig = {
     temperature: 0.1,
     responseMimeType: 'application/json',
@@ -201,7 +218,7 @@ function buildGeminiPayload(modelName, userPrompt) {
 
   return JSON.stringify({
     systemInstruction: {
-      parts: [{ text: SYSTEM_INSTRUCTION }],
+      parts: [{ text: systemInstruction }],
     },
     contents: [
       {
@@ -213,7 +230,7 @@ function buildGeminiPayload(modelName, userPrompt) {
   });
 }
 
-async function lookupWithGemini(userPrompt, query) {
+async function lookupWithGemini(systemInstruction, userPrompt, query) {
   let lastStatus = 502;
 
   for (let i = 0; i < GEMINI_FALLBACK_MODELS.length; i++) {
@@ -230,7 +247,7 @@ async function lookupWithGemini(userPrompt, query) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
-        body: buildGeminiPayload(modelName, userPrompt),
+        body: buildGeminiPayload(modelName, systemInstruction, userPrompt),
       });
       clearTimeout(timeout);
       lastStatus = response.status;
@@ -312,6 +329,7 @@ const server = http.createServer(async (req, res) => {
   const query = typeof body?.query === 'string' ? body.query.trim() : '';
   const sourceLanguage =
     body?.sourceLanguage === 'tr' ? 'tr' : body?.sourceLanguage === 'en' ? 'en' : null;
+  const mode = body?.mode === 'examples' ? 'examples' : 'lookup';
 
   if (!query || !sourceLanguage) {
     sendJson(res, 400, { error: 'Both query and sourceLanguage ("en" or "tr") are required.' });
@@ -326,14 +344,21 @@ const server = http.createServer(async (req, res) => {
   }
 
   const targetLanguage = sourceLanguage === 'en' ? 'tr' : 'en';
-  const userPrompt = `"${query}" (${sourceLanguage} -> ${targetLanguage})`;
+  const systemInstruction =
+    mode === 'examples' ? EXAMPLES_SYSTEM_INSTRUCTION : LOOKUP_SYSTEM_INSTRUCTION;
+  const userPrompt =
+    mode === 'examples'
+      ? `Give 2-3 natural example sentences for "${query}" (${sourceLanguage} -> ${targetLanguage}).`
+      : `"${query}" (${sourceLanguage} -> ${targetLanguage})`;
+
   const startedAt = Date.now();
 
-  // 1. Primary: Groq (ultra-fast free tier)
   if (hasValidGroqKey()) {
-    const groqOutcome = await lookupWithGroq(userPrompt);
+    const groqOutcome = await lookupWithGroq(systemInstruction, userPrompt);
     if (groqOutcome.ok) {
-      console.log(`[proxy] Groq (${GROQ_MODEL}) "${query}" -> ${Date.now() - startedAt}ms`);
+      console.log(
+        `[proxy] Groq (${GROQ_MODEL}) [${mode}] "${query}" -> ${Date.now() - startedAt}ms`
+      );
       sendJson(res, 200, { rawText: groqOutcome.rawText });
       return;
     }
@@ -353,10 +378,9 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // 2. Fallback: Gemini free-tier chain
-  const geminiOutcome = await lookupWithGemini(userPrompt, query);
+  const geminiOutcome = await lookupWithGemini(systemInstruction, userPrompt, query);
   if (geminiOutcome.ok) {
-    console.log(`[proxy] Gemini fallback "${query}" -> ${Date.now() - startedAt}ms`);
+    console.log(`[proxy] Gemini fallback [${mode}] "${query}" -> ${Date.now() - startedAt}ms`);
     sendJson(res, 200, { rawText: geminiOutcome.rawText });
     return;
   }
