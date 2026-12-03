@@ -94,6 +94,26 @@ export async function getHistory(): Promise<HistoryItem[]> {
   }
 }
 
+export async function findCachedLookup(
+  query: string,
+  sourceLanguage: LanguageCode
+): Promise<DictionaryResult | null> {
+  const id = makeEntryId(query, sourceLanguage);
+  const [favs, hist] = await Promise.all([getFavorites(), getHistory()]);
+
+  const favMatch = favs.find((item) => item.id === id)?.result;
+  if (favMatch) {
+    return favMatch;
+  }
+
+  const histMatch = hist.find((item) => item.id === id)?.cachedResult;
+  if (histMatch) {
+    return histMatch;
+  }
+
+  return null;
+}
+
 export async function addHistoryEntry(result: DictionaryResult): Promise<HistoryItem[]> {
   const query = (result.normalizedWord ?? result.query).trim();
   const id = makeEntryId(query, result.sourceLanguage);

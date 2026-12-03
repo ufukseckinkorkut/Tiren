@@ -22,6 +22,7 @@ import {
 } from '@/services/dictionary-service';
 import {
   addHistoryEntry,
+  findCachedLookup,
   getDefaultDirection,
   getFavorites,
   getHistory,
@@ -44,6 +45,7 @@ export default function HomeScreen() {
   const [sourceLang, setSourceLang] = useState<LanguageCode>('en');
   const [query, setQuery] = useState('');
   const [result, setResult] = useState<DictionaryResult | null>(null);
+  const [isCachedResult, setIsCachedResult] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [useMockMode, setUseMockMode] = useState(!isProxyConfigured);
@@ -87,7 +89,12 @@ export default function HomeScreen() {
   );
 
   const handleSearch = useCallback(
-    async (overrideText?: string, overrideLang?: LanguageCode, overrideMock?: boolean) => {
+    async (
+      overrideText?: string,
+      overrideLang?: LanguageCode,
+      overrideMock?: boolean,
+      forceRefresh = false
+    ) => {
       const activeLang = overrideLang ?? sourceLang;
       const textToSearch = (overrideText ?? query).trim();
       const mockActive = overrideMock ?? useMockMode;
@@ -98,20 +105,34 @@ export default function HomeScreen() {
 
       Keyboard.dismiss();
       setQuery(textToSearch);
-      setIsLoading(true);
       setErrorMessage(null);
 
+      // Return cached entry instantly when available in Live AI mode
+      if (!mockActive && !forceRefresh) {
+        const cached = await findCachedLookup(textToSearch, activeLang);
+        if (cached && cached.generatedByAI) {
+          setResult(cached);
+          setIsCachedResult(true);
+          const updatedHistory = await addHistoryEntry(cached);
+          setRecentHistory(updatedHistory);
+          return;
+        }
+      }
+
+      setIsLoading(true);
       const provider = mockActive ? mockDictionaryService : liveDictionaryService;
       const outcome = await provider.lookup(textToSearch, activeLang);
 
       setIsLoading(false);
       if (outcome.ok) {
         setResult(outcome.data);
+        setIsCachedResult(false);
         setErrorMessage(null);
         const updatedHistory = await addHistoryEntry(outcome.data);
         setRecentHistory(updatedHistory);
       } else {
         setResult(null);
+        setIsCachedResult(false);
         setErrorMessage(outcome.error);
       }
     },
@@ -133,14 +154,11 @@ export default function HomeScreen() {
     setQuery(incomingQuery);
 
     void (async () => {
-      const targetId = makeEntryId(incomingQuery, incomingLang);
-      const [favs, hist] = await Promise.all([getFavorites(), getHistory()]);
-      const savedMatch = favs.find((f) => f.id === targetId)?.result;
-      const histMatch = hist.find((h) => h.id === targetId)?.cachedResult;
-      const cached = savedMatch ?? histMatch;
+      const cached = await findCachedLookup(incomingQuery, incomingLang);
 
       if (cached) {
         setResult(cached);
+        setIsCachedResult(true);
         setErrorMessage(null);
         const updatedHistory = await addHistoryEntry(cached);
         setRecentHistory(updatedHistory);
@@ -171,13 +189,14 @@ export default function HomeScreen() {
     const nextMock = !useMockMode;
     setUseMockMode(nextMock);
     if (query.trim()) {
-      void handleSearch(query, sourceLang, nextMock);
+      void handleSearch(query, sourceLang, nextMock, true);
     }
   };
 
   const handleClear = () => {
     setQuery('');
     setResult(null);
+    setIsCachedResult(false);
     setErrorMessage(null);
   };
 
@@ -206,6 +225,7 @@ export default function HomeScreen() {
     setQuery(item.query);
     if (item.cachedResult) {
       setResult(item.cachedResult);
+      setIsCachedResult(true);
       setErrorMessage(null);
       void addHistoryEntry(item.cachedResult).then(setRecentHistory);
     } else {
@@ -359,7 +379,7 @@ export default function HomeScreen() {
               </Text>
               <View style={styles.chipRow}>
                 <Pressable
-                  onPress={() => void handleSearch()}
+                  onPress={() => void handleSearch(query, sourceLang, useMockMode, true)}
                   style={[styles.chip, { backgroundColor: colors.backgroundSelected }]}>
                   <Text style={[styles.chipText, { color: colors.text }]}>Retry</Text>
                 </Pressable>
@@ -479,11 +499,24 @@ export default function HomeScreen() {
                   </Text>
                 )}
 
-                <Text style={[styles.previewNotice, { color: colors.textSecondary }]}>
-                  {result.generatedByAI
-                    ? 'AI-generated assistance • verify critical usage'
-                    : 'Local mock data • validated via DictionaryResult parser'}
-                </Text>
+                <View style={styles.noticeRow}>
+                  <Text style={[styles.previewNotice, { color: colors.textSecondary }]}>
+                    {result.generatedByAI
+                      ? isCachedResult
+                        ? 'Saved on device • AI-generated assistance'
+                        : 'AI-generated assistance • verify critical usage'
+                      : 'Local mock data • validated via DictionaryResult parser'}
+                  </Text>
+
+                  {result.generatedByAI && isCachedResult && !useMockMode && (
+                    <Pressable
+                      onPress={() =>
+                        void handleSearch(result.query, result.sourceLanguage, false, true)
+                      }>
+                      <Text style={[styles.refreshLink, { color: colors.text }]}>Refresh</Text>
+                    </Pressable>
+                  )}
+                </View>
               </View>
 
               {result.entries.map((entry, idx) => (
@@ -785,8 +818,19 @@ const styles = StyleSheet.create({
   pronunciationText: {
     fontSize: 14,
   },
+  noticeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.two,
+  },
   previewNotice: {
     fontSize: 12,
+    flexShrink: 1,
+  },
+  refreshLink: {
+    fontSize: 12,
+    fontWeight: '600',
   },
   entryCard: {
     padding: Spacing.three,

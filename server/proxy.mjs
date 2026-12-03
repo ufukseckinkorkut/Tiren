@@ -42,6 +42,7 @@ const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
 const MAX_QUERY_LENGTH = 80;
 const REQUEST_TIMEOUT_MS = 15000;
+const RETRY_DELAY_MS = 1000;
 
 // Simple in-memory rate limiter (max 20 requests per minute per client IP)
 const RATE_WINDOW_MS = 60_000;
@@ -138,6 +139,29 @@ function readBody(req, maxBytes = 8192) {
   });
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function requestGeminiOnce(endpoint, requestBody) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: requestBody,
+    });
+    clearTimeout(timeout);
+    return response;
+  } catch (err) {
+    clearTimeout(timeout);
+    throw err;
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     sendJson(res, 204, {});
@@ -183,7 +207,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   const query = typeof body?.query === 'string' ? body.query.trim() : '';
-  const sourceLanguage = body?.sourceLanguage === 'tr' ? 'tr' : body?.sourceLanguage === 'en' ? 'en' : null;
+  const sourceLanguage =
+    body?.sourceLanguage === 'tr' ? 'tr' : body?.sourceLanguage === 'en' ? 'en' : null;
 
   if (!query || !sourceLanguage) {
     sendJson(res, 400, { error: 'Both query and sourceLanguage ("en" or "tr") are required.' });
@@ -207,36 +232,42 @@ const server = http.createServer(async (req, res) => {
     'Return valid JSON matching the required schema.',
   ].join('\n');
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const generationConfig = {
+    temperature: 0.2,
+    responseMimeType: 'application/json',
+  };
+
+  // Disable internal thinking tokens on Gemini 2.5 models for fast dictionary responses
+  if (GEMINI_MODEL.startsWith('gemini-2.5')) {
+    generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  }
+
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    GEMINI_MODEL
+  )}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+
+  const serializedPayload = JSON.stringify({
+    systemInstruction: {
+      parts: [{ text: SYSTEM_INSTRUCTION }],
+    },
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: userPrompt }],
+      },
+    ],
+    generationConfig,
+  });
 
   try {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      GEMINI_MODEL
-    )}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+    let upstream = await requestGeminiOnce(endpoint, serializedPayload);
 
-    const upstream = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: JSON.stringify({
-        systemInstruction: {
-          parts: [{ text: SYSTEM_INSTRUCTION }],
-        },
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: userPrompt }],
-          },
-        ],
-        generationConfig: {
-          temperature: 0.2,
-          responseMimeType: 'application/json',
-        },
-      }),
-    });
-
-    clearTimeout(timeout);
+    // Retry once on transient HTTP 503 overload (never on 429 quota limits)
+    if (upstream.status === 503) {
+      console.warn(`[proxy] Gemini returned 503 for "${query}", retrying once in ${RETRY_DELAY_MS}ms...`);
+      await sleep(RETRY_DELAY_MS);
+      upstream = await requestGeminiOnce(endpoint, serializedPayload);
+    }
 
     if (upstream.status === 429) {
       sendJson(res, 429, {
@@ -266,7 +297,6 @@ const server = http.createServer(async (req, res) => {
 
     sendJson(res, 200, { rawText: rawResponseText });
   } catch (err) {
-    clearTimeout(timeout);
     if (err instanceof Error && err.name === 'AbortError') {
       sendJson(res, 504, {
         error: 'The dictionary lookup timed out. Please try again.',
