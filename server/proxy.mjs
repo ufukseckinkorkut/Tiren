@@ -39,16 +39,14 @@ loadLocalEnv();
 
 const PORT = Number(process.env.PROXY_PORT || 3001);
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
-const PRIMARY_MODEL = (process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite').trim();
+const PRIMARY_MODEL = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
 
-// Free-tier fast fallback chain with immediate (0ms) switch on 503 high demand
+// Active free-tier models only (removed 2.5-flash-lite which returns 404)
 const FREE_FALLBACK_MODELS = [
   PRIMARY_MODEL,
-  'gemini-3.1-flash-lite',
-  'gemini-3.5-flash-lite',
-  'gemini-2.5-flash-lite',
-].filter((model, index, list) => Boolean(model) && list.indexOf(model) === index);
-
+  'gemini-3.6-flash',
+  PRIMARY_MODEL,
+].filter(Boolean);
 const MAX_QUERY_LENGTH = 80;
 const REQUEST_TIMEOUT_MS = 12000;
 
@@ -136,9 +134,11 @@ function buildPayloadForModel(modelName, userPrompt) {
     responseMimeType: 'application/json',
   };
 
-  if (modelName.startsWith('gemini-2.5')) {
-    generationConfig.thinkingConfig = { thinkingBudget: 0 };
-  } else if (modelName.startsWith('gemini-3.5') || modelName.startsWith('gemini-3.1')) {
+  if (
+    modelName.startsWith('gemini-3.5') ||
+    modelName.startsWith('gemini-3.6') ||
+    modelName.startsWith('gemini-3.1')
+  ) {
     generationConfig.thinkingConfig = { thinkingLevel: 'minimal' };
   }
 
