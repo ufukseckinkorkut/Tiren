@@ -39,10 +39,18 @@ loadLocalEnv();
 
 const PORT = Number(process.env.PROXY_PORT || 3001);
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
-const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
+const PRIMARY_MODEL = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
+
+// Free-tier fast fallback models used ONLY when primary model returns 503 high demand
+const FREE_FALLBACK_MODELS = [
+  PRIMARY_MODEL,
+  'gemini-3.1-flash-lite',
+  'gemini-2.5-flash-lite',
+].filter((model, index, list) => Boolean(model) && list.indexOf(model) === index);
+
 const MAX_QUERY_LENGTH = 80;
 const REQUEST_TIMEOUT_MS = 15000;
-const RETRY_DELAY_MS = 1000;
+const RETRY_DELAY_MS = 700;
 
 // Simple in-memory rate limiter (max 20 requests per minute per client IP)
 const RATE_WINDOW_MS = 60_000;
@@ -143,7 +151,37 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function requestGeminiOnce(endpoint, requestBody) {
+function buildPayloadForModel(modelName, userPrompt) {
+  const generationConfig = {
+    temperature: 0.2,
+    responseMimeType: 'application/json',
+  };
+
+  if (modelName.startsWith('gemini-2.5')) {
+    generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  } else if (modelName.startsWith('gemini-3.5') || modelName.startsWith('gemini-3.1')) {
+    generationConfig.thinkingConfig = { thinkingLevel: 'minimal' };
+  }
+
+  return JSON.stringify({
+    systemInstruction: {
+      parts: [{ text: SYSTEM_INSTRUCTION }],
+    },
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: userPrompt }],
+      },
+    ],
+    generationConfig,
+  });
+}
+
+async function requestGeminiModel(modelName, userPrompt) {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    modelName
+  )}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
@@ -152,7 +190,7 @@ async function requestGeminiOnce(endpoint, requestBody) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: controller.signal,
-      body: requestBody,
+      body: buildPayloadForModel(modelName, userPrompt),
     });
     clearTimeout(timeout);
     return response;
@@ -172,7 +210,7 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 200, {
       ok: true,
       hasApiKey: Boolean(GEMINI_API_KEY && GEMINI_API_KEY !== 'your_free_google_ai_studio_key_here'),
-      model: GEMINI_MODEL,
+      models: FREE_FALLBACK_MODELS,
     });
     return;
   }
@@ -232,41 +270,29 @@ const server = http.createServer(async (req, res) => {
     'Return valid JSON matching the required schema.',
   ].join('\n');
 
-  const generationConfig = {
-    temperature: 0.2,
-    responseMimeType: 'application/json',
-  };
-
-  // Disable internal thinking tokens on Gemini 2.5 models for fast dictionary responses
-  if (GEMINI_MODEL.startsWith('gemini-2.5')) {
-    generationConfig.thinkingConfig = { thinkingBudget: 0 };
-  }
-
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    GEMINI_MODEL
-  )}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
-
-  const serializedPayload = JSON.stringify({
-    systemInstruction: {
-      parts: [{ text: SYSTEM_INSTRUCTION }],
-    },
-    contents: [
-      {
-        role: 'user',
-        parts: [{ text: userPrompt }],
-      },
-    ],
-    generationConfig,
-  });
-
   try {
-    let upstream = await requestGeminiOnce(endpoint, serializedPayload);
+    let upstream = null;
 
-    // Retry once on transient HTTP 503 overload (never on 429 quota limits)
-    if (upstream.status === 503) {
-      console.warn(`[proxy] Gemini returned 503 for "${query}", retrying once in ${RETRY_DELAY_MS}ms...`);
-      await sleep(RETRY_DELAY_MS);
-      upstream = await requestGeminiOnce(endpoint, serializedPayload);
+    for (let i = 0; i < FREE_FALLBACK_MODELS.length; i++) {
+      const candidateModel = FREE_FALLBACK_MODELS[i];
+      upstream = await requestGeminiModel(candidateModel, userPrompt);
+
+      // Only fall back to the next free model on transient 503 high-demand errors
+      if (upstream.status === 503 && i < FREE_FALLBACK_MODELS.length - 1) {
+        const nextModel = FREE_FALLBACK_MODELS[i + 1];
+        console.warn(
+          `[proxy] ${candidateModel} returned 503 for "${query}", trying free fallback ${nextModel}...`
+        );
+        await sleep(RETRY_DELAY_MS);
+        continue;
+      }
+
+      break;
+    }
+
+    if (!upstream) {
+      sendJson(res, 502, { error: 'No response from AI provider.' });
+      return;
     }
 
     if (upstream.status === 429) {
@@ -276,11 +302,18 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (upstream.status === 503) {
+      sendJson(res, 503, {
+        error: 'Gemini free-tier servers are temporarily busy. Tap Retry in a moment.',
+      });
+      return;
+    }
+
     if (!upstream.ok) {
       const errText = await upstream.text().catch(() => '');
       console.error(`[proxy] Gemini HTTP ${upstream.status}:`, errText.slice(0, 300));
       sendJson(res, 502, {
-        error: `AI provider returned an error (HTTP ${upstream.status}). Check your free-tier model/key or retry later.`,
+        error: `AI provider returned an error (HTTP ${upstream.status}). Please retry later.`,
       });
       return;
     }
@@ -312,5 +345,5 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Tiren local proxy listening on http://0.0.0.0:${PORT}`);
-  console.log(`Model: ${GEMINI_MODEL} | API key loaded: ${Boolean(GEMINI_API_KEY)}`);
+  console.log(`Free models chain: ${FREE_FALLBACK_MODELS.join(' -> ')} | API key loaded: ${Boolean(GEMINI_API_KEY)}`);
 });
