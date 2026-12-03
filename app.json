@@ -1,11 +1,11 @@
 {
   "expo": {
-    "name": "LexiTR",
-    "slug": "LexiTR",
+    "name": "Tiren",
+    "slug": "tiren",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
-    "scheme": "lexitr",
+    "scheme": "tiren",
     "userInterfaceStyle": "automatic",
     "ios": {
       "icon": "./assets/expo.icon"

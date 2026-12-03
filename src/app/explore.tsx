@@ -1,180 +1,417 @@
-import { Image } from 'expo-image';
-import { SymbolView } from 'expo-symbols';
-import { Platform, Pressable, ScrollView, StyleSheet } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useFocusEffect, useRouter } from 'expo-router';
+import { useCallback, useState } from 'react';
+import {
+  Alert,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { ExternalLink } from '@/components/external-link';
-import { ThemedText } from '@/components/themed-text';
-import { ThemedView } from '@/components/themed-view';
-import { Collapsible } from '@/components/ui/collapsible';
-import { WebBadge } from '@/components/web-badge';
 import { BottomTabInset, MaxContentWidth, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
+import {
+  clearFavorites,
+  clearHistory,
+  FavoriteItem,
+  getDefaultDirection,
+  getFavorites,
+  getHistory,
+  HistoryItem,
+  removeFavoriteById,
+  setDefaultDirection,
+} from '@/services/local-storage';
+import { LanguageCode } from '@/types/dictionary';
 
-export default function TabTwoScreen() {
-  const safeAreaInsets = useSafeAreaInsets();
-  const insets = {
-    ...safeAreaInsets,
-    bottom: safeAreaInsets.bottom + BottomTabInset + Spacing.three,
+export default function SavedScreen() {
+  const colors = useTheme();
+  const router = useRouter();
+  const [favorites, setFavorites] = useState<FavoriteItem[]>([]);
+  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [defaultDir, setDefaultDir] = useState<LanguageCode>('en');
+
+  const loadAll = useCallback(async () => {
+    const [favs, hist, dir] = await Promise.all([
+      getFavorites(),
+      getHistory(),
+      getDefaultDirection(),
+    ]);
+    setFavorites(favs);
+    setHistory(hist);
+    setDefaultDir(dir);
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      void loadAll();
+    }, [loadAll])
+  );
+
+  const handleOpenWord = (word: string, sourceLanguage: LanguageCode) => {
+    router.navigate({
+      pathname: '/',
+      params: {
+        q: word,
+        lang: sourceLanguage,
+        ts: String(Date.now()),
+      },
+    });
   };
-  const theme = useTheme();
 
-  const contentPlatformStyle = Platform.select({
-    android: {
-      paddingTop: insets.top,
-      paddingLeft: insets.left,
-      paddingRight: insets.right,
-      paddingBottom: insets.bottom,
-    },
-    web: {
-      paddingTop: Spacing.six,
-      paddingBottom: Spacing.four,
-    },
-  });
+  const handleRemoveFavorite = async (id: string) => {
+    const updated = await removeFavoriteById(id);
+    setFavorites(updated);
+  };
+
+  const handleChangeDefaultDirection = async (nextDir: LanguageCode) => {
+    setDefaultDir(nextDir);
+    await setDefaultDirection(nextDir);
+  };
+
+  const handleClearHistory = () => {
+    Alert.alert(
+      'Clear Search History',
+      'Remove all recent searches stored on this device?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Clear',
+          style: 'destructive',
+          onPress: () => {
+            void clearHistory().then(() => setHistory([]));
+          },
+        },
+      ]
+    );
+  };
+
+  const handleClearFavorites = () => {
+    Alert.alert(
+      'Clear All Favorites',
+      'Remove all saved words stored on this device?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Clear All',
+          style: 'destructive',
+          onPress: () => {
+            void clearFavorites().then(() => setFavorites([]));
+          },
+        },
+      ]
+    );
+  };
 
   return (
-    <ScrollView
-      style={[styles.scrollView, { backgroundColor: theme.background }]}
-      contentInset={insets}
-      contentContainerStyle={[styles.contentContainer, contentPlatformStyle]}>
-      <ThemedView style={styles.container}>
-        <ThemedView style={styles.titleContainer}>
-          <ThemedText type="subtitle">Explore</ThemedText>
-          <ThemedText style={styles.centerText} themeColor="textSecondary">
-            This starter app includes example{'\n'}code to help you get started.
-          </ThemedText>
+    <View style={[styles.screen, { backgroundColor: colors.background }]}>
+      <SafeAreaView style={styles.safeArea} edges={['top']}>
+        <ScrollView
+          contentContainerStyle={styles.scrollContent}
+          showsVerticalScrollIndicator={false}>
+          {/* Header */}
+          <View style={styles.header}>
+            <Text style={[styles.title, { color: colors.text }]}>Saved & History</Text>
+            <Text style={[styles.subtitle, { color: colors.textSecondary }]}>
+              Stored locally on your iPhone • No account required
+            </Text>
+          </View>
 
-          <ExternalLink href="https://docs.expo.dev" asChild>
-            <Pressable style={({ pressed }) => pressed && styles.pressed}>
-              <ThemedView type="backgroundElement" style={styles.linkButton}>
-                <ThemedText type="link">Expo documentation</ThemedText>
-                <SymbolView
-                  tintColor={theme.text}
-                  name={{ ios: 'arrow.up.right.square', android: 'link', web: 'link' }}
-                  size={12}
-                />
-              </ThemedView>
-            </Pressable>
-          </ExternalLink>
-        </ThemedView>
+          {/* Favorites Section */}
+          <View style={styles.section}>
+            <View style={styles.sectionHeaderRow}>
+              <Text style={[styles.sectionTitle, { color: colors.text }]}>
+                Favorites ({favorites.length})
+              </Text>
+              {favorites.length > 0 && (
+                <Pressable onPress={handleClearFavorites}>
+                  <Text style={[styles.clearLink, { color: colors.textSecondary }]}>
+                    Clear all
+                  </Text>
+                </Pressable>
+              )}
+            </View>
 
-        <ThemedView style={styles.sectionsWrapper}>
-          <Collapsible title="File-based routing">
-            <ThemedText type="small">
-              This app has two screens: <ThemedText type="code">src/app/index.tsx</ThemedText> and{' '}
-              <ThemedText type="code">src/app/explore.tsx</ThemedText>
-            </ThemedText>
-            <ThemedText type="small">
-              The layout file in <ThemedText type="code">src/app/_layout.tsx</ThemedText> sets up
-              the tab navigator.
-            </ThemedText>
-            <ExternalLink href="https://docs.expo.dev/router/introduction">
-              <ThemedText type="linkPrimary">Learn more</ThemedText>
-            </ExternalLink>
-          </Collapsible>
+            {favorites.length === 0 ? (
+              <View style={[styles.card, { backgroundColor: colors.backgroundElement }]}>
+                <Text style={[styles.emptyText, { color: colors.textSecondary }]}>
+                  No saved words yet. Tap “☆ Save” on any lookup result to keep it here for quick
+                  review.
+                </Text>
+              </View>
+            ) : (
+              favorites.map((item) => {
+                const word = item.result.normalizedWord ?? item.result.query;
+                const previewTranslations = item.result.entries[0]?.translations
+                  .slice(0, 3)
+                  .join(', ');
 
-          <Collapsible title="Android, iOS, and web support">
-            <ThemedView type="backgroundElement" style={styles.collapsibleContent}>
-              <ThemedText type="small">
-                You can open this project on Android, iOS, and the web. To open the web version,
-                press <ThemedText type="smallBold">w</ThemedText> in the terminal running this
-                project.
-              </ThemedText>
-              <Image
-                source={require('@/assets/images/tutorial-web.png')}
-                style={styles.imageTutorial}
-              />
-            </ThemedView>
-          </Collapsible>
+                return (
+                  <View
+                    key={item.id}
+                    style={[styles.itemCard, { backgroundColor: colors.backgroundElement }]}>
+                    <Pressable
+                      onPress={() => handleOpenWord(word, item.result.sourceLanguage)}
+                      style={styles.itemMain}>
+                      <View style={styles.itemTitleRow}>
+                        <Text style={[styles.itemWord, { color: colors.text }]}>{word}</Text>
+                        <Text style={[styles.itemDir, { color: colors.textSecondary }]}>
+                          {item.result.sourceLanguage.toUpperCase()} →{' '}
+                          {item.result.targetLanguage.toUpperCase()}
+                        </Text>
+                      </View>
+                      {previewTranslations && (
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.itemPreview, { color: colors.textSecondary }]}>
+                          {previewTranslations}
+                        </Text>
+                      )}
+                    </Pressable>
 
-          <Collapsible title="Images">
-            <ThemedText type="small">
-              For static images, you can use the <ThemedText type="code">@2x</ThemedText> and{' '}
-              <ThemedText type="code">@3x</ThemedText> suffixes to provide files for different
-              screen densities.
-            </ThemedText>
-            <Image source={require('@/assets/images/react-logo.png')} style={styles.imageReact} />
-            <ExternalLink href="https://reactnative.dev/docs/images">
-              <ThemedText type="linkPrimary">Learn more</ThemedText>
-            </ExternalLink>
-          </Collapsible>
+                    <Pressable
+                      onPress={() => void handleRemoveFavorite(item.id)}
+                      style={[
+                        styles.removeButton,
+                        { backgroundColor: colors.backgroundSelected },
+                      ]}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Remove ${word} from favorites`}>
+                      <Text style={[styles.removeText, { color: colors.text }]}>Remove</Text>
+                    </Pressable>
+                  </View>
+                );
+              })
+            )}
+          </View>
 
-          <Collapsible title="Light and dark mode components">
-            <ThemedText type="small">
-              This template has light and dark mode support. The{' '}
-              <ThemedText type="code">useColorScheme()</ThemedText> hook lets you inspect what the
-              user&apos;s current color scheme is, and so you can adjust UI colors accordingly.
-            </ThemedText>
-            <ExternalLink href="https://docs.expo.dev/develop/user-interface/color-themes/">
-              <ThemedText type="linkPrimary">Learn more</ThemedText>
-            </ExternalLink>
-          </Collapsible>
+          {/* Recent History Section */}
+          <View style={styles.section}>
+            <View style={styles.sectionHeaderRow}>
+              <Text style={[styles.sectionTitle, { color: colors.text }]}>
+                Recent Searches ({history.length})
+              </Text>
+              {history.length > 0 && (
+                <Pressable onPress={handleClearHistory}>
+                  <Text style={[styles.clearLink, { color: colors.textSecondary }]}>
+                    Clear history
+                  </Text>
+                </Pressable>
+              )}
+            </View>
 
-          <Collapsible title="Animations">
-            <ThemedText type="small">
-              This template includes an example of an animated component. The{' '}
-              <ThemedText type="code">src/components/ui/collapsible.tsx</ThemedText> component uses
-              the powerful <ThemedText type="code">react-native-reanimated</ThemedText> library to
-              animate opening this hint.
-            </ThemedText>
-          </Collapsible>
-        </ThemedView>
-        {Platform.OS === 'web' && <WebBadge />}
-      </ThemedView>
-    </ScrollView>
+            {history.length === 0 ? (
+              <View style={[styles.card, { backgroundColor: colors.backgroundElement }]}>
+                <Text style={[styles.emptyText, { color: colors.textSecondary }]}>
+                  Your recent lookups will appear here automatically.
+                </Text>
+              </View>
+            ) : (
+              <View style={[styles.card, { backgroundColor: colors.backgroundElement }]}>
+                {history.map((item, idx) => (
+                  <Pressable
+                    key={item.id}
+                    onPress={() => handleOpenWord(item.query, item.sourceLanguage)}
+                    style={[
+                      styles.historyRow,
+                      idx > 0 && {
+                        borderTopWidth: StyleSheet.hairlineWidth,
+                        borderTopColor: colors.backgroundSelected,
+                      },
+                    ]}>
+                    <Text style={[styles.historyWord, { color: colors.text }]}>
+                      {item.query}
+                    </Text>
+                    <Text style={[styles.itemDir, { color: colors.textSecondary }]}>
+                      {item.sourceLanguage.toUpperCase()} →{' '}
+                      {item.sourceLanguage === 'en' ? 'TR' : 'EN'}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            )}
+          </View>
+
+          {/* Settings Section */}
+          <View style={styles.section}>
+            <Text style={[styles.sectionTitle, { color: colors.text }]}>Settings</Text>
+            <View style={[styles.card, { backgroundColor: colors.backgroundElement }]}>
+              <Text style={[styles.settingLabel, { color: colors.text }]}>
+                Default Startup Direction
+              </Text>
+              <Text style={[styles.settingHint, { color: colors.textSecondary }]}>
+                Applied automatically the next time you open Tiren.
+              </Text>
+
+              <View style={styles.settingRow}>
+                <Pressable
+                  onPress={() => void handleChangeDefaultDirection('en')}
+                  style={[
+                    styles.settingOption,
+                    {
+                      backgroundColor:
+                        defaultDir === 'en' ? colors.text : colors.backgroundSelected,
+                    },
+                  ]}>
+                  <Text
+                    style={[
+                      styles.settingOptionText,
+                      {
+                        color: defaultDir === 'en' ? colors.background : colors.text,
+                      },
+                    ]}>
+                    EN → TR
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  onPress={() => void handleChangeDefaultDirection('tr')}
+                  style={[
+                    styles.settingOption,
+                    {
+                      backgroundColor:
+                        defaultDir === 'tr' ? colors.text : colors.backgroundSelected,
+                    },
+                  ]}>
+                  <Text
+                    style={[
+                      styles.settingOptionText,
+                      {
+                        color: defaultDir === 'tr' ? colors.background : colors.text,
+                      },
+                    ]}>
+                    TR → EN
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          </View>
+        </ScrollView>
+      </SafeAreaView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  scrollView: {
+  screen: {
     flex: 1,
-  },
-  contentContainer: {
-    flexDirection: 'row',
-    justifyContent: 'center',
-  },
-  container: {
-    maxWidth: MaxContentWidth,
-    flexGrow: 1,
-  },
-  titleContainer: {
-    gap: Spacing.three,
-    alignItems: 'center',
-    paddingHorizontal: Spacing.four,
-    paddingVertical: Spacing.six,
-  },
-  centerText: {
-    textAlign: 'center',
-  },
-  pressed: {
-    opacity: 0.7,
-  },
-  linkButton: {
-    flexDirection: 'row',
-    paddingHorizontal: Spacing.four,
-    paddingVertical: Spacing.two,
-    borderRadius: Spacing.five,
-    justifyContent: 'center',
-    gap: Spacing.one,
     alignItems: 'center',
   },
-  sectionsWrapper: {
-    gap: Spacing.five,
-    paddingHorizontal: Spacing.four,
-    paddingTop: Spacing.three,
-  },
-  collapsibleContent: {
-    alignItems: 'center',
-  },
-  imageTutorial: {
+  safeArea: {
+    flex: 1,
     width: '100%',
-    aspectRatio: 296 / 171,
-    borderRadius: Spacing.three,
-    marginTop: Spacing.two,
+    maxWidth: MaxContentWidth,
   },
-  imageReact: {
-    width: 100,
-    height: 100,
-    alignSelf: 'center',
+  scrollContent: {
+    paddingHorizontal: Spacing.three,
+    paddingTop: Spacing.three,
+    paddingBottom: BottomTabInset + Spacing.five,
+    gap: Spacing.four,
+  },
+  header: {
+    gap: Spacing.one,
+  },
+  title: {
+    fontSize: 28,
+    fontWeight: '700',
+    letterSpacing: -0.5,
+  },
+  subtitle: {
+    fontSize: 14,
+  },
+  section: {
+    gap: Spacing.two,
+  },
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  sectionTitle: {
+    fontSize: 17,
+    fontWeight: '700',
+  },
+  clearLink: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  card: {
+    padding: Spacing.three,
+    borderRadius: 16,
+    gap: Spacing.two,
+  },
+  emptyText: {
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  itemCard: {
+    padding: Spacing.three,
+    borderRadius: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.two,
+  },
+  itemMain: {
+    flex: 1,
+    gap: 2,
+  },
+  itemTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.two,
+  },
+  itemWord: {
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  itemDir: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  itemPreview: {
+    fontSize: 13,
+  },
+  removeButton: {
+    paddingHorizontal: Spacing.three,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  removeText: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  historyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: Spacing.two,
+  },
+  historyWord: {
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  settingLabel: {
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  settingHint: {
+    fontSize: 13,
+  },
+  settingRow: {
+    flexDirection: 'row',
+    gap: Spacing.two,
+    marginTop: Spacing.one,
+  },
+  settingOption: {
+    flex: 1,
+    paddingVertical: Spacing.two,
+    borderRadius: 10,
+    alignItems: 'center',
+  },
+  settingOptionText: {
+    fontSize: 14,
+    fontWeight: '600',
   },
 });
